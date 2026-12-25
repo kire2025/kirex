@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import com.kirex.netwatch.monitor.NetworkStatsTracker
 import com.kirex.netwatch.monitor.VpnFreeMonitorService
@@ -71,10 +72,23 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private val NetWatchDarkColors = darkColorScheme(
+        primary = Color(0xFF38BDF8),
+        onPrimary = Color(0xFF082F49),
+        secondary = Color(0xFF22C55E),
+        background = Color(0xFF0B1120),
+        surface = Color(0xFF0F172A),
+        surfaceVariant = Color(0xFF1E293B),
+        surfaceContainerHigh = Color(0xFF162032),
+        onBackground = Color(0xFFF1F5F9),
+        onSurface = Color(0xFFF1F5F9),
+        onSurfaceVariant = Color(0xFF94A3B8)
+    )
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = NetWatchDarkColors) {
                 NetWatchScreen(
                     viewModel = viewModel,
                     onStartVpnCapture = { startCaptureFlow(vpnFree = false) },

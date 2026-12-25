@@ -1,6 +1,7 @@
 package com.kirex.netwatch.ui
 
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -22,12 +23,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -40,21 +44,24 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -88,8 +95,8 @@ import java.util.Locale
 
 private val TIME_FORMATTER: DateTimeFormatter =
     DateTimeFormatter.ofPattern("HH:mm:ss.SSS").withZone(ZoneId.systemDefault())
-private val DATE_FORMATTER: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneId.systemDefault())
+private val DATE_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -131,6 +138,7 @@ fun NetWatchScreen(
     var showClearDialog by remember { mutableStateOf(false) }
     var showMarkerDialog by remember { mutableStateOf(false) }
     var dismissPrivateDnsBanner by remember { mutableStateOf(false) }
+    var inspectedLog by remember { mutableStateOf<ConnectionLogEntity?>(null) }
 
     LaunchedEffect(statusMessage) {
         val msg = statusMessage ?: return@LaunchedEffect
@@ -141,36 +149,64 @@ fun NetWatchScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                ),
                 title = {
-                    Column {
-                        Text("Kirex NetWatch", fontWeight = FontWeight.Bold)
-                        Text(
-                            text = "v${BuildConfig.VERSION_NAME} · Research Lab",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        isVpnCapturing -> Color(0xFF22C55E)
+                                        isVpnFreeCapturing -> Color(0xFF38BDF8)
+                                        else -> Color(0xFF64748B)
+                                    }
+                                )
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "Kirex NetWatch",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME} · ${
+                                    when {
+                                        isVpnCapturing -> "Full VPN Active"
+                                        isVpnFreeCapturing -> "VPN-Free Active"
+                                        else -> "Standby"
+                                    }
+                                }",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 },
                 actions = {
                     IconButton(onClick = { showMarkerDialog = true }) {
-                        Icon(Icons.Default.Flag, contentDescription = "Add experiment marker")
+                        Icon(Icons.Default.Flag, contentDescription = "Add marker")
                     }
                     IconButton(
                         onClick = { viewModel.checkForUpdates(silent = false) },
                         enabled = !isCheckingUpdate
                     ) {
-                        Icon(Icons.Default.SystemUpdate, contentDescription = "Check for updates")
+                        Icon(Icons.Default.SystemUpdate, contentDescription = "Check updates")
                     }
                     Box {
                         IconButton(onClick = { showExportMenu = true }) {
-                            Icon(Icons.Default.Download, contentDescription = "Export logs")
+                            Icon(Icons.Default.Download, contentDescription = "Export")
                         }
                         DropdownMenu(
                             expanded = showExportMenu,
                             onDismissRequest = { showExportMenu = false }
                         ) {
                             DropdownMenuItem(
-                                text = { Text("Export Experiment ZIP (All + Screenshots)") },
+                                text = { Text("Export Experiment ZIP (All + Shots)") },
                                 onClick = {
                                     showExportMenu = false
                                     onRequestExport(ExportFormat.ZIP)
@@ -193,10 +229,32 @@ fun NetWatchScreen(
                         }
                     }
                     IconButton(onClick = { showClearDialog = true }) {
-                        Icon(Icons.Default.Delete, contentDescription = "Clear all logs")
+                        Icon(Icons.Default.Delete, contentDescription = "Clear data")
                     }
                 }
             )
+        },
+        bottomBar = {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Default.List, contentDescription = null) },
+                    label = { Text("Timeline") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.Analytics, contentDescription = null) },
+                    label = { Text("Insights") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Default.Science, contentDescription = null) },
+                    label = { Text("Lab (${experimentTrials.size})") }
+                )
+            }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
@@ -212,15 +270,15 @@ fun NetWatchScreen(
                     progress = updateProgress,
                     onInstallClick = viewModel::downloadAndInstallUpdate
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
             }
 
             if (privateDnsActive && !dismissPrivateDnsBanner) {
                 PrivateDnsWarningBanner(onDismiss = { dismissPrivateDnsBanner = true })
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
             }
 
-            CaptureControlCard(
+            CompactCapturePanel(
                 isVpnCapturing = isVpnCapturing,
                 isVpnFreeCapturing = isVpnFreeCapturing,
                 hasUsageStatsPermission = hasUsageStatsPermission,
@@ -240,26 +298,6 @@ fun NetWatchScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            TabRow(selectedTabIndex = selectedTab) {
-                Tab(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    text = { Text("Timeline") }
-                )
-                Tab(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    text = { Text("Insights") }
-                )
-                Tab(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    text = { Text("Lab (${experimentTrials.size})") }
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
             when (selectedTab) {
                 0 -> TimelineTab(
                     isCapturing = isCapturing,
@@ -271,7 +309,8 @@ fun NetWatchScreen(
                     onSearchChange = viewModel::updateSearchQuery,
                     onProtocolSelect = viewModel::selectProtocol,
                     onToggleTrackersOnly = viewModel::toggleTrackersOnly,
-                    onToggleScreenOffOnly = viewModel::toggleScreenOffOnly
+                    onToggleScreenOffOnly = viewModel::toggleScreenOffOnly,
+                    onLogClick = { inspectedLog = it }
                 )
 
                 1 -> InsightsTab(
@@ -298,6 +337,21 @@ fun NetWatchScreen(
                 )
             }
         }
+    }
+
+    inspectedLog?.let { entry ->
+        ConnectionDetailSheet(
+            entry = entry,
+            onDismiss = { inspectedLog = null },
+            onFilterApp = { pkg ->
+                viewModel.updateSearchQuery(pkg)
+                inspectedLog = null
+            },
+            onFilterDomain = { host ->
+                viewModel.updateSearchQuery(host)
+                inspectedLog = null
+            }
+        )
     }
 
     if (showMarkerDialog) {
@@ -335,6 +389,131 @@ fun NetWatchScreen(
 }
 
 @Composable
+private fun CompactCapturePanel(
+    isVpnCapturing: Boolean,
+    isVpnFreeCapturing: Boolean,
+    hasUsageStatsPermission: Boolean,
+    isMicActive: Boolean,
+    stats: LogStats,
+    micEventCount: Int,
+    onStartVpn: () -> Unit,
+    onStartVpnFree: () -> Unit,
+    onStop: () -> Unit
+) {
+    val isCapturing = isVpnCapturing || isVpnFreeCapturing
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        border = BorderStroke(1.dp, Color(0xFF334155))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    color = if (isMicActive) Color(0xFF7F1D1D) else Color(0xFF0F172A),
+                    shape = RoundedCornerShape(20.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = null,
+                            modifier = Modifier.size(13.dp),
+                            tint = if (isMicActive) Color(0xFFFCA5A5) else Color(0xFF94A3B8)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isMicActive) "MIC LIVE" else "Mic Idle",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isMicActive) Color(0xFFFCA5A5) else Color(0xFF94A3B8)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                if (isCapturing) {
+                    Button(
+                        onClick = onStop,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                    ) {
+                        Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Stop", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onStartVpnFree,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (hasUsageStatsPermission) "VPN-Free" else "VPN-Free*",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    Button(
+                        onClick = onStartVpn,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Text("Full VPN", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            HorizontalDivider(color = Color(0xFF334155), thickness = 0.5.dp)
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                MetricTile("Flows", stats.totalConnections.toString())
+                MetricTile(
+                    "Trackers",
+                    stats.trackerConnections.toString(),
+                    if (stats.trackerConnections > 0) Color(0xFFF59E0B) else null
+                )
+                MetricTile("Uploaded", formatBytes(stats.totalBytesSent))
+                MetricTile(
+                    "Mic Hits",
+                    micEventCount.toString(),
+                    if (micEventCount > 0) Color(0xFFEF4444) else null
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricTile(label: String, value: String, valueColor: Color? = null) {
+    Column(horizontalAlignment = Alignment.Start) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            color = valueColor ?: MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
 private fun UpdateAvailableBanner(
     update: ReleaseUpdateInfo,
     progress: Float?,
@@ -342,7 +521,7 @@ private fun UpdateAvailableBanner(
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F))
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF0C4A6E))
     ) {
         Column(modifier = Modifier.padding(10.dp)) {
             Row(
@@ -353,29 +532,27 @@ private fun UpdateAvailableBanner(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Update available: v${update.versionName}",
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
                     )
                     Text(
-                        text = "Signed APK verified with SHA-256",
+                        text = "Signed APK · SHA-256 verified",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color(0xFFBAE6FD)
                     )
                 }
                 Button(
                     onClick = onInstallClick,
-                    enabled = progress == null
+                    enabled = progress == null,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                 ) {
                     Text(if (progress == null) "Update" else "${(progress * 100).toInt()}%")
                 }
             }
             if (progress != null) {
                 Spacer(modifier = Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
             }
         }
     }
@@ -390,173 +567,19 @@ private fun PrivateDnsWarningBanner(onDismiss: () -> Unit) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Private DNS is ON — TLS/QUIC SNI still works, but disable Private DNS during tests to also capture UDP/53 DNS answers.",
+                text = "Private DNS is ON — turn it off during tests to capture UDP/53 DNS answers.",
                 style = MaterialTheme.typography.labelSmall,
                 color = Color(0xFFFDE68A),
                 modifier = Modifier.weight(1f)
             )
-            IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+            IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
                 Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = Color(0xFFFDE68A))
             }
         }
-    }
-}
-
-@Composable
-private fun CaptureControlCard(
-    isVpnCapturing: Boolean,
-    isVpnFreeCapturing: Boolean,
-    hasUsageStatsPermission: Boolean,
-    isMicActive: Boolean,
-    stats: LogStats,
-    micEventCount: Int,
-    onStartVpn: () -> Unit,
-    onStartVpnFree: () -> Unit,
-    onStop: () -> Unit
-) {
-    val isCapturing = isVpnCapturing || isVpnFreeCapturing
-    val statusText = when {
-        isVpnCapturing -> "Full VPN Mode Active"
-        isVpnFreeCapturing -> "VPN-Free Mode Active (UsageStats)"
-        else -> "Capture Stopped"
-    }
-
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-    ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isVpnCapturing -> Color(0xFF22C55E)
-                                        isVpnFreeCapturing -> Color(0xFF38BDF8)
-                                        else -> Color(0xFF94A3B8)
-                                    }
-                                )
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                            tint = if (isMicActive) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = if (isMicActive) "MIC RECORDING ACTIVE" else "Mic idle",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (isMicActive) FontWeight.Bold else FontWeight.Normal,
-                            color = if (isMicActive) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                if (isCapturing) {
-                    Button(
-                        onClick = onStop,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Stop,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Stop")
-                    }
-                }
-            }
-
-            if (!isCapturing) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onStartVpn,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Full VPN", maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = onStartVpnFree,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = if (hasUsageStatsPermission) "VPN-Free" else "VPN-Free (Grant)",
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                StatItem(label = "Flows", value = stats.totalConnections.toString())
-                StatItem(
-                    label = "Trackers",
-                    value = stats.trackerConnections.toString(),
-                    highlightColor = if (stats.trackerConnections > 0) Color(0xFFF59E0B) else null
-                )
-                StatItem(label = "Uploaded", value = formatBytes(stats.totalBytesSent))
-                StatItem(
-                    label = "Mic Hits",
-                    value = micEventCount.toString(),
-                    highlightColor = if (micEventCount > 0) Color(0xFFEF4444) else null
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatItem(label: String, value: String, highlightColor: Color? = null) {
-    Column {
-        Text(
-            text = value,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            color = highlightColor ?: MaterialTheme.colorScheme.onSurface
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }
 
@@ -571,7 +594,8 @@ private fun TimelineTab(
     onSearchChange: (String) -> Unit,
     onProtocolSelect: (String) -> Unit,
     onToggleTrackersOnly: () -> Unit,
-    onToggleScreenOffOnly: () -> Unit
+    onToggleScreenOffOnly: () -> Unit,
+    onLogClick: (ConnectionLogEntity) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         OutlinedTextField(
@@ -579,7 +603,8 @@ private fun TimelineTab(
             onValueChange = onSearchChange,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            placeholder = { Text("Filter app, domain, tracker, or IP...") },
+            shape = RoundedCornerShape(12.dp),
+            placeholder = { Text("Search app, domain, tracker, or IP...") },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             trailingIcon = {
                 if (searchQuery.isNotEmpty()) {
@@ -602,18 +627,18 @@ private fun TimelineTab(
                 FilterChip(
                     selected = selectedProtocol == proto,
                     onClick = { onProtocolSelect(proto) },
-                    label = { Text(proto) }
+                    label = { Text(proto, style = MaterialTheme.typography.labelSmall) }
                 )
             }
             FilterChip(
                 selected = trackersOnly,
                 onClick = onToggleTrackersOnly,
-                label = { Text("Trackers") }
+                label = { Text("Trackers", style = MaterialTheme.typography.labelSmall) }
             )
             FilterChip(
                 selected = screenOffOnly,
                 onClick = onToggleScreenOffOnly,
-                label = { Text("Screen-Off") }
+                label = { Text("Screen-Off", style = MaterialTheme.typography.labelSmall) }
             )
         }
 
@@ -628,9 +653,9 @@ private fun TimelineTab(
             ) {
                 Text(
                     text = if (isCapturing) {
-                        "Listening for connections...\nOpen an app or lock your screen to catch background activity."
+                        "Listening for connections...\nOpen any app or lock your screen to catch background activity."
                     } else {
-                        "No matching records yet.\nTap Full VPN or VPN-Free to begin logging."
+                        "No matching records yet.\nTap Full VPN or VPN-Free above to begin logging."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -639,11 +664,11 @@ private fun TimelineTab(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 16.dp),
+                contentPadding = PaddingValues(bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(logs, key = { it.id }) { entry ->
-                    ConnectionLogCard(entry)
+                    ConnectionLogCard(entry, onClick = { onLogClick(entry) })
                 }
             }
         }
@@ -651,104 +676,111 @@ private fun TimelineTab(
 }
 
 @Composable
-private fun ConnectionLogCard(entry: ConnectionLogEntity) {
-    val instant = remember(entry.timestampMs) { Instant.ofEpochMilli(entry.timestampMs) }
-    val timeText = remember(entry.timestampMs) { TIME_FORMATTER.format(instant) }
-    val dateText = remember(entry.timestampMs) { DATE_FORMATTER.format(instant) }
+private fun ConnectionLogCard(
+    entry: ConnectionLogEntity,
+    onClick: () -> Unit
+) {
+    val timeText = remember(entry.timestampMs) {
+        TIME_FORMATTER.format(Instant.ofEpochMilli(entry.timestampMs))
+    }
     val isTracker = entry.trackerCategory != TrackerClassification.CATEGORY_NORMAL
+    val isFailure = entry.connectionResult.contains("FAIL") ||
+        entry.connectionResult.contains("ERROR") ||
+        entry.connectionResult.contains("RESET")
     val isBackground = !entry.screenOn || entry.deviceLocked
 
+    val accentColor = when {
+        isFailure -> Color(0xFFEF4444)
+        isTracker -> Color(0xFFF59E0B)
+        else -> Color(0xFF22C55E)
+    }
+
     Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (isTracker) Color(0xFF2B1F16) else MaterialTheme.colorScheme.surfaceContainerHigh
-        )
+            containerColor = if (isFailure) {
+                Color(0xFF271418)
+            } else if (isTracker) {
+                Color(0xFF251E15)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            }
+        ),
+        border = BorderStroke(0.5.dp, Color(0xFF1E293B))
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            // Row 1: Status dot + App Name + Timestamp
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = entry.appName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (entry.appVersion.isNotBlank()) {
-                            "${entry.packageName} · v${entry.appVersion}"
-                        } else {
-                            entry.packageName
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(accentColor)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = entry.appName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = timeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = timeText,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = if (entry.batteryPct >= 0) "$dateText · ${entry.batteryPct}%" else dateText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // Row 2: Domain / IP + Bytes
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val host = entry.domain ?: entry.destinationIp
+                Text(
+                    text = if (entry.domainInferred && entry.domain != null) "$host (inferred)" else host,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    color = if (isTracker) Color(0xFFFBBF24) else MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "↑${formatBytes(entry.bytesSent)} ↓${formatBytes(entry.bytesReceived)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            val displayHost = entry.domain ?: entry.destinationIp
-            Text(
-                text = if (entry.domainInferred && entry.domain != null) "$displayHost (inferred)" else displayHost,
-                style = MaterialTheme.typography.bodyMedium,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                color = if (isTracker) Color(0xFFFBBF24) else MaterialTheme.colorScheme.primary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = "${entry.destinationIp}:${entry.destinationPort} · ↑${formatBytes(entry.bytesSent)} ↓${formatBytes(entry.bytesReceived)}",
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
+            // Row 3: Concise metadata line + key badges
             Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 SmallBadge(text = entry.protocol, containerColor = protocolColor(entry.protocol))
-                SmallBadge(text = entry.detectionSource, containerColor = Color(0xFF334155))
                 if (entry.networkType != "UNKNOWN") {
-                    SmallBadge(text = entry.networkType, containerColor = Color(0xFF1D4ED8))
-                }
-                if (entry.connectionResult != "ACTIVE" && entry.connectionResult != "ESTABLISHED" && entry.connectionResult != "SENT") {
-                    SmallBadge(
-                        text = entry.connectionResult,
-                        containerColor = if (entry.connectionResult.contains("FAIL") || entry.connectionResult.contains("ERROR") || entry.connectionResult.contains("RESET")) {
-                            Color(0xFFB91C1C)
-                        } else {
-                            Color(0xFF475569)
-                        }
-                    )
+                    SmallBadge(text = entry.networkType, containerColor = Color(0xFF1E3A8A))
                 }
                 if (isTracker) {
                     SmallBadge(
@@ -756,16 +788,126 @@ private fun ConnectionLogCard(entry: ConnectionLogEntity) {
                         containerColor = trackerColor(entry.trackerCategory)
                     )
                 }
+                if (isFailure || entry.connectionResult == "TIMEOUT_IDLE") {
+                    SmallBadge(
+                        text = entry.connectionResult,
+                        containerColor = if (isFailure) Color(0xFFB91C1C) else Color(0xFF475569)
+                    )
+                }
                 if (isBackground) {
                     SmallBadge(text = "SCREEN OFF", containerColor = Color(0xFF7F1D1D))
-                } else if (!entry.foregroundApp.isNullOrBlank() && entry.foregroundApp != entry.packageName) {
-                    SmallBadge(text = "BG (in: ${entry.foregroundApp.substringAfterLast('.')})", containerColor = Color(0xFF4C1D95))
                 }
-                if (entry.durationMs >= 1000L) {
-                    SmallBadge(text = "${entry.durationMs / 1000}s", containerColor = Color(0xFF1E293B))
+                val metaParts = buildList {
+                    if (entry.appVersion.isNotBlank()) add("v${entry.appVersion.substringBefore(" ")}")
+                    if (entry.durationMs >= 1000L) add("${entry.durationMs / 1000}s")
+                    if (entry.batteryPct >= 0) add("${entry.batteryPct}%")
+                }
+                if (metaParts.isNotEmpty()) {
+                    Text(
+                        text = metaParts.joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ConnectionDetailSheet(
+    entry: ConnectionLogEntity,
+    onDismiss: () -> Unit,
+    onFilterApp: (String) -> Unit,
+    onFilterDomain: (String) -> Unit
+) {
+    val startText = remember(entry.timestampMs) {
+        TIME_FORMATTER.format(Instant.ofEpochMilli(entry.timestampMs))
+    }
+    val endMs = if (entry.endTimestampMs > 0L) entry.endTimestampMs else entry.timestampMs
+    val endText = remember(endMs) { TIME_FORMATTER.format(Instant.ofEpochMilli(endMs)) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceVariant
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = entry.appName,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "${entry.packageName} ${if (entry.appVersion.isNotBlank()) "· v${entry.appVersion}" else ""}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = Color(0xFF334155))
+
+            DetailRow("Connection ID", entry.connectionId.ifBlank { "—" })
+            DetailRow("Session ID", entry.sessionId.ifBlank { "—" })
+            DetailRow("Domain", (entry.domain ?: "—") + if (entry.domainInferred) " (inferred)" else "")
+            DetailRow("Destination", "${entry.destinationIp}:${entry.destinationPort} (src :${entry.sourcePort})")
+            DetailRow("Detection", entry.detectionSource)
+            DetailRow("Result", entry.connectionResult)
+            DetailRow("Start / End", "$startText → $endText (${entry.durationMs} ms)")
+            DetailRow("Bytes", "↑ ${formatBytes(entry.bytesSent)} (${entry.bytesSent} B) / ↓ ${formatBytes(entry.bytesReceived)} (${entry.bytesReceived} B)")
+            DetailRow("Network", entry.networkType)
+            DetailRow("Screen / Lock", "screenOn=${entry.screenOn}, locked=${entry.deviceLocked}")
+            DetailRow("Foreground App", entry.foregroundApp ?: "—")
+            DetailRow("Battery", if (entry.batteryPct >= 0) "${entry.batteryPct}%" else "—")
+            DetailRow("Tracker", entry.trackerOwner?.let { "$it (${entry.trackerCategory})" } ?: entry.trackerCategory)
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { onFilterApp(entry.packageName) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Filter App", maxLines = 1)
+                }
+                val target = entry.domain ?: entry.destinationIp
+                Button(
+                    onClick = { onFilterDomain(target) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Filter Target", maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(110.dp)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
@@ -779,6 +921,11 @@ private fun InsightsTab(
     onClearComparison: () -> Unit,
     onFilterByApp: (String) -> Unit
 ) {
+    var selectedSessionAIdx by remember(sessions) { mutableIntStateOf(if (sessions.size >= 2) 1 else 0) }
+    var selectedSessionBIdx by remember(sessions) { mutableIntStateOf(0) }
+    var showMenuA by remember { mutableStateOf(false) }
+    var showMenuB by remember { mutableStateOf(false) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 16.dp),
@@ -809,12 +956,14 @@ private fun InsightsTab(
                     Column(modifier = Modifier.padding(10.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = "${alert.appName} · ${alert.attemptCount}x",
                                 style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
                             )
                             SmallBadge(
                                 text = alert.connectionResult,
@@ -833,7 +982,6 @@ private fun InsightsTab(
         }
 
         item {
-            Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "Compare Two Sessions",
                 style = MaterialTheme.typography.titleSmall,
@@ -847,12 +995,78 @@ private fun InsightsTab(
                 )
             } else {
                 Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        val sA = sessions[selectedSessionAIdx.coerceIn(sessions.indices)]
+                        OutlinedButton(
+                            onClick = { showMenuA = true },
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "A: ${DATE_TIME_FORMATTER.format(Instant.ofEpochMilli(sA.startedAtMs))}",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        }
+                        DropdownMenu(expanded = showMenuA, onDismissRequest = { showMenuA = false }) {
+                            sessions.forEachIndexed { idx, s ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text("${DATE_TIME_FORMATTER.format(Instant.ofEpochMilli(s.startedAtMs))} (${s.totalConnections} flows)")
+                                    },
+                                    onClick = {
+                                        selectedSessionAIdx = idx
+                                        showMenuA = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Box(modifier = Modifier.weight(1f)) {
+                        val sB = sessions[selectedSessionBIdx.coerceIn(sessions.indices)]
+                        OutlinedButton(
+                            onClick = { showMenuB = true },
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "B: ${DATE_TIME_FORMATTER.format(Instant.ofEpochMilli(sB.startedAtMs))}",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        }
+                        DropdownMenu(expanded = showMenuB, onDismissRequest = { showMenuB = false }) {
+                            sessions.forEachIndexed { idx, s ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text("${DATE_TIME_FORMATTER.format(Instant.ofEpochMilli(s.startedAtMs))} (${s.totalConnections} flows)")
+                                    },
+                                    onClick = {
+                                        selectedSessionBIdx = idx
+                                        showMenuB = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = { onCompareSessions(sessions[1], sessions[0]) },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        onClick = {
+                            val sA = sessions[selectedSessionAIdx.coerceIn(sessions.indices)]
+                            val sB = sessions[selectedSessionBIdx.coerceIn(sessions.indices)]
+                            onCompareSessions(sA, sB)
+                        },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                     ) {
-                        Text("Compare Latest 2 Sessions", style = MaterialTheme.typography.labelSmall)
+                        Text("Compare A vs B", style = MaterialTheme.typography.labelSmall)
                     }
                     if (comparison != null) {
                         OutlinedButton(
@@ -863,6 +1077,7 @@ private fun InsightsTab(
                         }
                     }
                 }
+
                 comparison?.let { cmp ->
                     Spacer(modifier = Modifier.height(8.dp))
                     SessionComparisonCard(cmp)
@@ -871,7 +1086,6 @@ private fun InsightsTab(
         }
 
         item {
-            Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "Top Apps (by Screen-Off Upload)",
                 style = MaterialTheme.typography.titleSmall,
@@ -893,12 +1107,14 @@ private fun InsightsTab(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onFilterByApp(item.packageName) },
-                    shape = RoundedCornerShape(10.dp)
+                    shape = RoundedCornerShape(10.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -941,7 +1157,7 @@ private fun InsightsTab(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = "↑Total: ${formatBytes(item.totalBytesSent)} · ↑Locked: ${formatBytes(item.screenOffBytesSent)}",
+                                text = "↑${formatBytes(item.totalBytesSent)} (Off: ${formatBytes(item.screenOffBytesSent)})",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
                                 color = if (item.screenOffBytesSent > 20_000L) Color(0xFFF87171) else MaterialTheme.colorScheme.primary
@@ -962,7 +1178,7 @@ private fun SessionComparisonCard(cmp: SessionComparison) {
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                text = "Previous (${cmp.sessionA.sessionId}) vs Latest (${cmp.sessionB.sessionId})",
+                text = "Session A (${cmp.sessionA.sessionId}) → Session B (${cmp.sessionB.sessionId})",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 color = Color(0xFFBAE6FD)
@@ -976,13 +1192,13 @@ private fun SessionComparisonCard(cmp: SessionComparison) {
                 style = MaterialTheme.typography.labelSmall
             )
             Text(
-                text = "Uploaded: ${formatBytes(cmp.sessionA.totalBytesSent)} → ${formatBytes(cmp.sessionB.totalBytesSent)} (Locked: ${formatBytes(cmp.sessionA.screenOffBytesSent)} → ${formatBytes(cmp.sessionB.screenOffBytesSent)})",
+                text = "Uploaded: ${formatBytes(cmp.sessionA.totalBytesSent)} → ${formatBytes(cmp.sessionB.totalBytesSent)} (Off: ${formatBytes(cmp.sessionA.screenOffBytesSent)} → ${formatBytes(cmp.sessionB.screenOffBytesSent)})",
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace
             )
             if (cmp.newTargetsInB.isNotEmpty()) {
                 Text(
-                    text = "New servers in latest (${cmp.newTargetsInB.size}): ${cmp.newTargetsInB.take(5).joinToString(", ")}",
+                    text = "New servers in B (${cmp.newTargetsInB.size}): ${cmp.newTargetsInB.take(6).joinToString(", ")}",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color(0xFFFDE68A)
                 )
@@ -1002,6 +1218,7 @@ private fun ExperimentLabTab(
     onOpenCustomMarker: () -> Unit
 ) {
     var pendingAdTrial by remember { mutableStateOf<ExperimentTrialEntity?>(null) }
+    var showEventsFeed by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1011,66 +1228,64 @@ private fun ExperimentLabTab(
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+                border = BorderStroke(1.dp, Color(0xFF334155))
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text(
-                        text = "Blinded Experiment Mode",
+                        text = "Blinded Experiment Protocol",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Assigns random treatments using neutral trial codes (T-001...) so you never type spoken product names on this phone.",
+                        text = "1. Assign random trial (T-001...) · 2. Log trigger without typing product names · 3. Log ad sighting + screenshot.",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color(0xFFCBD5E1)
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Button(onClick = onAssignRandomTrial) {
-                        Text("Assign Random Trial")
-                    }
-                }
-            }
-        }
-
-        val latestTrial = trials.firstOrNull()
-        if (latestTrial != null) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            onLogTrialPhase(
-                                latestTrial.trialCode,
-                                latestTrial.treatment,
-                                "TRIGGER_LOGGED",
-                                "",
-                                "Trigger executed",
-                                null
-                            )
-                        },
-                        modifier = Modifier.weight(1f)
+                    val latestTrial = trials.firstOrNull()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Log Trigger (${latestTrial.trialCode})", maxLines = 1)
-                    }
-                    Button(
-                        onClick = { pendingAdTrial = latestTrial },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Log Ad + Shot", maxLines = 1)
+                        Button(
+                            onClick = onAssignRandomTrial,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text("1. New Trial", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        }
+                        if (latestTrial != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    onLogTrialPhase(
+                                        latestTrial.trialCode,
+                                        latestTrial.treatment,
+                                        "TRIGGER_LOGGED",
+                                        "",
+                                        "Trigger executed",
+                                        null
+                                    )
+                                },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text("2. Trigger (${latestTrial.trialCode})", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
+                            Button(
+                                onClick = { pendingAdTrial = latestTrial },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text("3. Ad + Shot", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            }
+                        }
                     }
                 }
             }
         }
 
         item {
-            Text(
-                text = "Quick Markers",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(4.dp))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1089,84 +1304,117 @@ private fun ExperimentLabTab(
                     onClick = onOpenCustomMarker,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Text("+ Custom", style = MaterialTheme.typography.labelSmall)
+                    Text("+ Marker", style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
 
-        items(trials, key = { "trial-${it.id}" }) { trial ->
-            val timeText = remember(trial.timestampMs) { TIME_FORMATTER.format(Instant.ofEpochMilli(trial.timestampMs)) }
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Row(
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = !showEventsFeed,
+                    onClick = { showEventsFeed = false },
+                    label = { Text("Trials (${trials.size})") }
+                )
+                FilterChip(
+                    selected = showEventsFeed,
+                    onClick = { showEventsFeed = true },
+                    label = { Text("System & Mic Events (${events.size})") }
+                )
+            }
+        }
+
+        if (!showEventsFeed) {
+            if (trials.isEmpty()) {
+                item {
+                    Text(
+                        text = "No blinded trials yet. Tap '1. New Trial' to assign your first randomized treatment.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                items(trials, key = { "trial-${it.id}" }) { trial ->
+                    val timeText = remember(trial.timestampMs) { TIME_FORMATTER.format(Instant.ofEpochMilli(trial.timestampMs)) }
+                    Card(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SmallBadge(text = trial.trialCode, containerColor = Color(0xFF0284C7))
-                            SmallBadge(text = trial.treatment, containerColor = Color(0xFF7C3AED))
-                            SmallBadge(text = trial.phase, containerColor = Color(0xFF16A34A))
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SmallBadge(text = trial.trialCode, containerColor = Color(0xFF0284C7))
+                                    SmallBadge(text = trial.treatment, containerColor = Color(0xFF7C3AED))
+                                    SmallBadge(text = trial.phase, containerColor = Color(0xFF16A34A))
+                                }
+                                Text(text = timeText, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                            }
+                            if (trial.adPlatform.isNotBlank() || trial.notes.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = listOf(trial.adPlatform, trial.notes).filter { it.isNotBlank() }.joinToString(" · "),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            if (!trial.screenshotPath.isNullOrBlank()) {
+                                Text(
+                                    text = "Screenshot attached (SHA-256: ${trial.screenshotSha256?.take(12)}...)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF38BDF8)
+                                )
+                            }
                         }
-                        Text(text = timeText, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
                     }
-                    if (trial.adPlatform.isNotBlank() || trial.notes.isNotBlank()) {
+                }
+            }
+        } else {
+            items(events, key = { "event-${it.id}" }) { event ->
+                val instant = remember(event.timestampMs) { Instant.ofEpochMilli(event.timestampMs) }
+                val timeText = remember(event.timestampMs) { TIME_FORMATTER.format(instant) }
+                val isMic = event.eventType.startsWith("MIC_")
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (event.eventType == "MIC_START") Color(0xFF3F1518) else MaterialTheme.colorScheme.surfaceContainerHigh
+                    )
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SmallBadge(
+                                text = event.eventType,
+                                containerColor = if (isMic) Color(0xFFDC2626) else Color(0xFF0284C7)
+                            )
+                            Text(
+                                text = timeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = listOf(trial.adPlatform, trial.notes).filter { it.isNotBlank() }.joinToString(" · "),
-                            style = MaterialTheme.typography.labelSmall
+                            text = event.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
                         )
-                    }
-                    if (!trial.screenshotPath.isNullOrBlank()) {
-                        Text(
-                            text = "Screenshot attached (SHA-256: ${trial.screenshotSha256?.take(12)}...)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF38BDF8)
-                        )
-                    }
-                }
-            }
-        }
-
-        items(events, key = { "event-${it.id}" }) { event ->
-            val instant = remember(event.timestampMs) { Instant.ofEpochMilli(event.timestampMs) }
-            val timeText = remember(event.timestampMs) { TIME_FORMATTER.format(instant) }
-            val dateText = remember(event.timestampMs) { DATE_FORMATTER.format(instant) }
-            val isMic = event.eventType.startsWith("MIC_")
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (event.eventType == "MIC_START") Color(0xFF3F1518) else MaterialTheme.colorScheme.surfaceContainerHigh
-                )
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SmallBadge(
-                            text = event.eventType,
-                            containerColor = if (isMic) Color(0xFFDC2626) else Color(0xFF0284C7)
-                        )
-                        Text(
-                            text = "$dateText $timeText",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = event.label,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    if (event.details.isNotBlank()) {
-                        Text(
-                            text = event.details,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        if (event.details.isNotBlank()) {
+                            Text(
+                                text = event.details,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
