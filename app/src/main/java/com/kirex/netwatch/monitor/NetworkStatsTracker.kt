@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.os.Process
 import com.kirex.netwatch.attribution.AppResolver
 import com.kirex.netwatch.data.ConnectionLogEntity
+import java.util.UUID
 
 data class NetUsageSample(
     val uid: Int,
@@ -85,8 +86,6 @@ class NetStatsDeltaCalculator {
         lastTotals.clear()
     }
 }
-
-import java.util.UUID
 
 /**
  * Polls Android's NetworkStatsManager to attribute per-app upload/download byte spikes
