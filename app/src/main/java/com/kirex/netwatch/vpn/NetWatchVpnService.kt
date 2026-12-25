@@ -14,16 +14,20 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.kirex.netwatch.attribution.AppResolver
 import com.kirex.netwatch.data.AppDatabase
+import com.kirex.netwatch.data.ResearchEventEntity
 import com.kirex.netwatch.monitor.DeviceContextMonitor
 import com.kirex.netwatch.monitor.MicActivityMonitor
 import com.kirex.netwatch.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -33,6 +37,9 @@ class NetWatchVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
     private var forwarder: PacketForwarder? = null
     private var micMonitor: MicActivityMonitor? = null
+    private var networkCallbackHandle: DeviceContextMonitor.NetworkCallbackHandle? = null
+    private var batterySampleJob: Job? = null
+    private var contextMonitor: DeviceContextMonitor? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -87,8 +94,60 @@ class NetWatchVpnService : VpnService() {
         val db = AppDatabase.getInstance(applicationContext)
         val logDao = db.connectionLogDao()
         val eventDao = db.researchEventDao()
+        val dnsDao = db.dnsMappingDao()
         val appResolver = AppResolver(applicationContext)
         val deviceContextMonitor = DeviceContextMonitor(applicationContext)
+        contextMonitor = deviceContextMonitor
+
+        val sessionId = "vpn-" + java.time.Instant.now().toString().replace(":", "").take(15)
+        _currentSessionId.value = sessionId
+
+        val startSnap = deviceContextMonitor.snapshot()
+        val settingsDetails = deviceContextMonitor.buildSessionSettingsSummary("FULL_VPN")
+        serviceScope.launch {
+            eventDao.insert(
+                ResearchEventEntity(
+                    timestampMs = System.currentTimeMillis(),
+                    eventType = "SESSION_START",
+                    label = "Full VPN capture started",
+                    details = settingsDetails,
+                    screenOn = startSnap.screenOn,
+                    deviceLocked = startSnap.deviceLocked
+                )
+            )
+        }
+
+        networkCallbackHandle = deviceContextMonitor.registerNetworkChangeCallback { transition, snap ->
+            serviceScope.launch {
+                eventDao.insert(
+                    ResearchEventEntity(
+                        timestampMs = System.currentTimeMillis(),
+                        eventType = "NET_CHANGE",
+                        label = "Network changed: $transition",
+                        details = "battery=${snap.batteryPct}% (charging=${snap.isCharging})",
+                        screenOn = snap.screenOn,
+                        deviceLocked = snap.deviceLocked
+                    )
+                )
+            }
+        }
+
+        batterySampleJob = serviceScope.launch {
+            while (isActive) {
+                delay(10 * 60_000L)
+                val snap = deviceContextMonitor.snapshot()
+                eventDao.insert(
+                    ResearchEventEntity(
+                        timestampMs = System.currentTimeMillis(),
+                        eventType = "BATTERY_SAMPLE",
+                        label = "Battery: ${snap.batteryPct}%",
+                        details = "charging=${snap.isCharging}, saver=${snap.batterySaverOn}, net=${snap.networkType}",
+                        screenOn = snap.screenOn,
+                        deviceLocked = snap.deviceLocked
+                    )
+                )
+            }
+        }
 
         val micActivityMonitor = MicActivityMonitor(
             context = applicationContext,
@@ -102,21 +161,32 @@ class NetWatchVpnService : VpnService() {
         micMonitor = micActivityMonitor
         micActivityMonitor.start()
 
+        val initialDns = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+            dnsDao.getRecentMappings(4096)
+        }
+
         val packetForwarder = PacketForwarder(
+            sessionId = sessionId,
             vpnService = this,
             tunInput = FileInputStream(tunFd.fileDescriptor),
             tunOutput = FileOutputStream(tunFd.fileDescriptor),
             appResolver = appResolver,
             deviceContextMonitor = deviceContextMonitor,
+            initialDnsMappings = initialDns,
+            onDnsLearned = { mapping ->
+                serviceScope.launch {
+                    dnsDao.upsert(mapping)
+                }
+            },
             onConnectionLogged = { entry, onInserted ->
                 serviceScope.launch {
                     val rowId = logDao.insert(entry)
                     onInserted(rowId)
                 }
             },
-            onFlowMetricsUpdated = { rowId, bytesSent, bytesReceived, durationMs ->
+            onFlowMetricsUpdated = { rowId, bytesSent, bytesReceived, durationMs, endMs, result ->
                 serviceScope.launch {
-                    logDao.updateMetrics(rowId, bytesSent, bytesReceived, durationMs)
+                    logDao.updateMetrics(rowId, bytesSent, bytesReceived, durationMs, endMs, result)
                 }
             }
         )
@@ -126,7 +196,31 @@ class NetWatchVpnService : VpnService() {
     }
 
     private fun stopCapture() {
-        _isRunning.value = false
+        val wasRunning = _isRunning.getAndSet(false)
+        batterySampleJob?.cancel()
+        batterySampleJob = null
+        networkCallbackHandle?.unregister()
+        networkCallbackHandle = null
+
+        if (wasRunning) {
+            val snap = contextMonitor?.snapshot()
+            val eventDao = AppDatabase.getInstance(applicationContext).researchEventDao()
+            if (snap != null) {
+                serviceScope.launch {
+                    eventDao.insert(
+                        ResearchEventEntity(
+                            timestampMs = System.currentTimeMillis(),
+                            eventType = "SESSION_STOP",
+                            label = "Full VPN capture stopped",
+                            details = "battery=${snap.batteryPct}% (charging=${snap.isCharging}), net=${snap.networkType}",
+                            screenOn = snap.screenOn,
+                            deviceLocked = snap.deviceLocked
+                        )
+                    )
+                }
+            }
+        }
+
         micMonitor?.stop()
         micMonitor = null
 
@@ -199,6 +293,9 @@ class NetWatchVpnService : VpnService() {
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _currentSessionId = MutableStateFlow("")
+        val currentSessionId: StateFlow<String> = _currentSessionId.asStateFlow()
 
         fun start(context: Context) {
             val intent = Intent(context, NetWatchVpnService::class.java).apply {

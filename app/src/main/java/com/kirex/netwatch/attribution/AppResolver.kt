@@ -1,7 +1,9 @@
 package com.kirex.netwatch.attribution
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.os.Build
 import android.os.Process
 import android.system.OsConstants
 import com.kirex.netwatch.packet.IpV4Packet
@@ -12,7 +14,8 @@ import java.util.concurrent.ConcurrentHashMap
 data class AppIdentity(
     val uid: Int,
     val appName: String,
-    val packageName: String
+    val packageName: String,
+    val appVersion: String = ""
 )
 
 class AppResolver(context: Context) {
@@ -54,9 +57,9 @@ class AppResolver(context: Context) {
 
     private fun lookupUid(uid: Int): AppIdentity {
         when (uid) {
-            0 -> return AppIdentity(0, "Kernel / Root", "android.root")
-            1000 -> return AppIdentity(1000, "Android System", "android")
-            1051 -> return AppIdentity(1051, "System DNS Resolver", "system.netd")
+            0 -> return AppIdentity(0, "Kernel / Root", "android.root", "system")
+            1000 -> return AppIdentity(1000, "Android System", "android", Build.VERSION.RELEASE)
+            1051 -> return AppIdentity(1051, "System DNS Resolver", "system.netd", Build.VERSION.RELEASE)
         }
 
         val packages = try {
@@ -86,8 +89,30 @@ class AppResolver(context: Context) {
             primaryPkg
         }
 
+        val versionString = lookupPackageVersion(primaryPkg)
         val displayName = if (packages.size > 1) "$appLabel (+${packages.size - 1})" else appLabel
-        return AppIdentity(uid = uid, appName = displayName, packageName = primaryPkg)
+        return AppIdentity(
+            uid = uid,
+            appName = displayName,
+            packageName = primaryPkg,
+            appVersion = versionString
+        )
+    }
+
+    private fun lookupPackageVersion(packageName: String): String {
+        return try {
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            val vName = pkgInfo.versionName ?: "?"
+            val vCode = pkgInfo.longVersionCode
+            "$vName ($vCode)"
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     fun clearCache() = uidCache.clear()

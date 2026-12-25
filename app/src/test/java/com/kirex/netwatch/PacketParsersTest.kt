@@ -3,8 +3,14 @@ package com.kirex.netwatch
 import com.kirex.netwatch.attribution.TrackerClassification
 import com.kirex.netwatch.attribution.TrackerClassifier
 import com.kirex.netwatch.data.ConnectionLogEntity
+import com.kirex.netwatch.data.DnsMappingEntity
+import com.kirex.netwatch.data.ExperimentTrialEntity
 import com.kirex.netwatch.data.LogExporter
 import com.kirex.netwatch.data.ResearchEventEntity
+import java.io.ByteArrayInputStream
+import java.util.zip.ZipInputStream
+import com.kirex.netwatch.monitor.NetStatsDeltaCalculator
+import com.kirex.netwatch.monitor.NetUsageSample
 import com.kirex.netwatch.packet.DnsCache
 import com.kirex.netwatch.packet.DnsParser
 import com.kirex.netwatch.packet.HttpHostParser
@@ -257,28 +263,50 @@ class PacketParsersTest {
 
         now += 61_000L
         assertNull(cache.get("1.2.3.4"))
+
+        // Persistent history fallback marks domain as inferred
+        val inferred = cache.lookupInferred("1.2.3.4")
+        assertNotNull(inferred)
+        assertEquals("tracker.example.com", inferred!!.domain)
+        assertTrue(inferred.inferred)
+        assertEquals("DNS_HISTORY_INFERRED", inferred.detectionSource)
+
+        // Preloaded DB mappings resolve immediately
+        cache.preload(listOf(DnsMappingEntity("9.9.9.9", "preloaded.example.com", "DNS_ANSWER", 500L)))
+        assertEquals("preloaded.example.com", cache.lookupInferred("9.9.9.9")?.domain)
     }
 
     @Test
-    fun exportsMergedCsvAndJsonWithMetricsAndEvents() {
+    fun exportsMergedCsvJsonAndZipWithExactMillisecondTimestamps() {
+        val startMs = 1_798_180_123_456L
+        val endMs = 1_798_180_127_656L
         val logs = listOf(
             ConnectionLogEntity(
                 id = 1,
-                timestampMs = 1_700_000_005_000L,
+                connectionId = "conn1234abcd",
+                sessionId = "vpn-20261225T11",
+                timestampMs = startMs,
+                endTimestampMs = endMs,
                 uid = 10234,
                 appName = "Shop, \"Fast\"",
                 packageName = "com.example.shop",
+                appVersion = "4.12.1 (41201)",
                 protocol = "TCP",
                 domain = "analytics.tiktok.com",
+                domainInferred = true,
                 destinationIp = "23.45.67.89",
                 destinationPort = 443,
                 sourcePort = 51234,
-                detectionSource = "TLS_SNI",
+                detectionSource = "DNS_HISTORY_INFERRED",
+                connectionResult = "FAILED_CONNECT",
                 bytesSent = 42_500L,
                 bytesReceived = 12_300L,
                 durationMs = 4_200L,
+                networkType = "WIFI",
                 screenOn = false,
                 deviceLocked = true,
+                foregroundApp = "com.android.launcher",
+                batteryPct = 84,
                 trackerCategory = TrackerClassification.CATEGORY_AD_TRACKER,
                 trackerOwner = "TikTok"
             )
@@ -286,16 +314,16 @@ class PacketParsersTest {
         val events = listOf(
             ResearchEventEntity(
                 id = 1,
-                timestampMs = 1_700_000_000_000L,
+                timestampMs = startMs - 5_000L,
                 eventType = "MARKER",
                 label = "Spoke Trigger Word",
-                details = "bagpipe reeds",
+                details = "T-001",
                 screenOn = false,
                 deviceLocked = true
             ),
             ResearchEventEntity(
                 id = 2,
-                timestampMs = 1_700_000_002_000L,
+                timestampMs = startMs - 3_000L,
                 eventType = "MIC_START",
                 label = "Microphone recording started",
                 details = "active_sessions=1",
@@ -303,20 +331,79 @@ class PacketParsersTest {
                 deviceLocked = true
             )
         )
+        val trials = listOf(
+            ExperimentTrialEntity(
+                id = 1,
+                timestampMs = startMs - 10_000L,
+                sessionId = "vpn-20261225T11",
+                trialCode = "T-001",
+                treatment = "SPOKEN_ONLY",
+                phase = "ASSIGNED",
+                adPlatform = "TikTok",
+                notes = "Blinded",
+                screenOn = true,
+                networkType = "WIFI",
+                batteryPct = 85
+            )
+        )
 
         val csv = LogExporter.toCsv(logs, events)
-        assertTrue(csv.contains("CONNECTION,"))
-        assertTrue(csv.contains("\"Shop, \"\"Fast\"\"\""))
-        assertTrue(csv.contains(",42500,12300,4200,false,true,AD_TRACKER,TikTok"))
-        assertTrue(csv.contains("MIC_START,"))
-        assertTrue(csv.contains("Spoke Trigger Word,bagpipe reeds"))
+        assertTrue(csv.contains(",1798180123456,"))
+        assertTrue(csv.contains(",1798180127656,"))
+        assertTrue(csv.contains("conn1234abcd,vpn-20261225T11,"))
+        assertTrue(csv.contains("analytics.tiktok.com,true,"))
+        assertTrue(csv.contains(",FAILED_CONNECT,42500,12300,4200,WIFI,false,true,com.android.launcher,84,AD_TRACKER,TikTok"))
 
-        val json = LogExporter.toJson(logs, events)
-        assertTrue(json.contains("\"research_events\""))
-        assertTrue(json.contains("\"connections\""))
-        assertTrue(json.contains("\"bytes_sent\": 42500"))
-        assertTrue(json.contains("\"tracker_owner\": \"TikTok\""))
-        assertTrue(json.contains("\"event_type\": \"MIC_START\""))
+        val json = LogExporter.toJson(logs, events, trials)
+        assertTrue(json.contains("\"timestamp_ms\": 1798180123456"))
+        assertTrue(json.contains("\"end_timestamp_ms\": 1798180127656"))
+        assertTrue(json.contains("\"domain_inferred\": true"))
+        assertTrue(json.contains("\"battery_pct\": 84"))
+        assertTrue(json.contains("\"experiment_trials\""))
+
+        val zipBytes = ByteArrayOutputStream()
+        LogExporter.writeExperimentZipBundle(zipBytes, logs, events, trials)
+        val zipNames = mutableListOf<String>()
+        ZipInputStream(ByteArrayInputStream(zipBytes.toByteArray())).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                zipNames.add(entry.name)
+                zis.closeEntry()
+            }
+        }
+        assertTrue(zipNames.contains("connections_and_events.csv"))
+        assertTrue(zipNames.contains("experiment_trials.csv"))
+        assertTrue(zipNames.contains("full_bundle.json"))
+    }
+
+    @Test
+    fun computesNetworkStatsDeltasWithoutDoubleCounting() {
+        val calc = NetStatsDeltaCalculator()
+
+        // First poll sets baseline -> emits nothing
+        val baseline = listOf(
+            NetUsageSample(uid = 10100, transport = "WIFI", isForeground = false, txBytes = 1000L, rxBytes = 5000L),
+            NetUsageSample(uid = 10100, transport = "WIFI", isForeground = false, txBytes = 200L, rxBytes = 300L)
+        )
+        assertTrue(calc.computeDeltas(baseline).isEmpty())
+
+        // Second poll: uid 10100 uploads +1500B in background, new uid 10200 appears in foreground
+        val second = listOf(
+            NetUsageSample(uid = 10100, transport = "WIFI", isForeground = false, txBytes = 2700L, rxBytes = 5300L),
+            NetUsageSample(uid = 10200, transport = "CELL", isForeground = true, txBytes = 800L, rxBytes = 2400L)
+        )
+        val deltas = calc.computeDeltas(second)
+        assertEquals(2, deltas.size)
+
+        val bgDelta = deltas.first { it.uid == 10100 }
+        assertEquals(1500L, bgDelta.deltaTxBytes)
+        assertEquals(0L, bgDelta.deltaRxBytes)
+        assertEquals("WIFI", bgDelta.transport)
+
+        val fgDelta = deltas.first { it.uid == 10200 }
+        assertEquals(800L, fgDelta.deltaTxBytes)
+        assertEquals(2400L, fgDelta.deltaRxBytes)
+        assertTrue(fgDelta.isForeground)
     }
 
     private fun buildClientHelloHandshake(hostname: String): ByteArray {

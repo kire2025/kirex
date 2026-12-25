@@ -17,12 +17,37 @@ data class LogStats(
 data class AppSummary(
     val appName: String,
     val packageName: String,
+    val appVersion: String,
     val connectionCount: Int,
+    val failedCount: Int,
     val trackerCount: Int,
     val uniqueServers: Int,
     val totalBytesSent: Long,
     val screenOffBytesSent: Long,
     val lastSeenMs: Long
+)
+
+data class RepeatedConnectionAlert(
+    val appName: String,
+    val packageName: String,
+    val target: String,
+    val connectionResult: String,
+    val attemptCount: Int,
+    val totalBytesSent: Long,
+    val lastSeenMs: Long
+)
+
+data class SessionSummary(
+    val sessionId: String,
+    val startedAtMs: Long,
+    val endedAtMs: Long,
+    val totalConnections: Int,
+    val failedConnections: Int,
+    val trackerConnections: Int,
+    val uniqueApps: Int,
+    val uniqueServers: Int,
+    val totalBytesSent: Long,
+    val screenOffBytesSent: Long
 )
 
 @Dao
@@ -35,7 +60,9 @@ interface ConnectionLogDao {
         UPDATE connection_logs
         SET bytesSent = :bytesSent,
             bytesReceived = :bytesReceived,
-            durationMs = :durationMs
+            durationMs = :durationMs,
+            endTimestampMs = :endTimestampMs,
+            connectionResult = :connectionResult
         WHERE id = :id
         """
     )
@@ -43,7 +70,9 @@ interface ConnectionLogDao {
         id: Long,
         bytesSent: Long,
         bytesReceived: Long,
-        durationMs: Long
+        durationMs: Long,
+        endTimestampMs: Long,
+        connectionResult: String
     )
 
     @Query(
@@ -90,7 +119,9 @@ interface ConnectionLogDao {
         SELECT
             appName,
             packageName,
+            MAX(appVersion) AS appVersion,
             COUNT(*) AS connectionCount,
+            SUM(CASE WHEN connectionResult IN ('CONNECT_FAILED', 'RST_BY_PEER', 'WRITE_ERROR', 'READ_ERROR', 'TIMEOUT_IDLE') THEN 1 ELSE 0 END) AS failedCount,
             SUM(CASE WHEN trackerCategory != 'NORMAL' THEN 1 ELSE 0 END) AS trackerCount,
             COUNT(DISTINCT COALESCE(domain, destinationIp)) AS uniqueServers,
             COALESCE(SUM(bytesSent), 0) AS totalBytesSent,
@@ -102,6 +133,53 @@ interface ConnectionLogDao {
         """
     )
     fun observeAppSummaries(): Flow<List<AppSummary>>
+
+    @Query(
+        """
+        SELECT
+            appName,
+            packageName,
+            COALESCE(domain, destinationIp) AS target,
+            connectionResult,
+            COUNT(*) AS attemptCount,
+            COALESCE(SUM(bytesSent), 0) AS totalBytesSent,
+            MAX(timestampMs) AS lastSeenMs
+        FROM connection_logs
+        WHERE protocol != 'DNS'
+        GROUP BY packageName, COALESCE(domain, destinationIp), connectionResult
+        HAVING COUNT(*) >= :minAttempts
+        ORDER BY
+            CASE WHEN connectionResult IN ('CONNECT_FAILED', 'RST_BY_PEER', 'WRITE_ERROR', 'READ_ERROR', 'TIMEOUT_IDLE') THEN 0 ELSE 1 END,
+            attemptCount DESC
+        LIMIT 50
+        """
+    )
+    fun observeRepeatedConnectionAlerts(minAttempts: Int = 4): Flow<List<RepeatedConnectionAlert>>
+
+    @Query(
+        """
+        SELECT
+            sessionId,
+            MIN(timestampMs) AS startedAtMs,
+            MAX(CASE WHEN endTimestampMs > 0 THEN endTimestampMs ELSE timestampMs END) AS endedAtMs,
+            COUNT(*) AS totalConnections,
+            SUM(CASE WHEN connectionResult IN ('CONNECT_FAILED', 'RST_BY_PEER', 'WRITE_ERROR', 'READ_ERROR', 'TIMEOUT_IDLE') THEN 1 ELSE 0 END) AS failedConnections,
+            SUM(CASE WHEN trackerCategory != 'NORMAL' THEN 1 ELSE 0 END) AS trackerConnections,
+            COUNT(DISTINCT packageName) AS uniqueApps,
+            COUNT(DISTINCT COALESCE(domain, destinationIp)) AS uniqueServers,
+            COALESCE(SUM(bytesSent), 0) AS totalBytesSent,
+            COALESCE(SUM(CASE WHEN screenOn = 0 OR deviceLocked = 1 THEN bytesSent ELSE 0 END), 0) AS screenOffBytesSent
+        FROM connection_logs
+        WHERE sessionId != ''
+        GROUP BY sessionId
+        ORDER BY startedAtMs DESC
+        LIMIT 20
+        """
+    )
+    fun observeSessions(): Flow<List<SessionSummary>>
+
+    @Query("SELECT DISTINCT COALESCE(domain, destinationIp) FROM connection_logs WHERE sessionId = :sessionId")
+    suspend fun getTargetsForSession(sessionId: String): List<String>
 
     @Query("SELECT * FROM connection_logs ORDER BY timestampMs DESC, id DESC")
     suspend fun getAllForExport(): List<ConnectionLogEntity>

@@ -6,6 +6,7 @@ import com.kirex.netwatch.attribution.AppIdentity
 import com.kirex.netwatch.attribution.AppResolver
 import com.kirex.netwatch.attribution.TrackerClassifier
 import com.kirex.netwatch.data.ConnectionLogEntity
+import com.kirex.netwatch.data.DnsMappingEntity
 import com.kirex.netwatch.monitor.DeviceContextMonitor
 import com.kirex.netwatch.packet.DnsCache
 import com.kirex.netwatch.packet.DnsParser
@@ -25,6 +26,7 @@ import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,21 +34,25 @@ import kotlin.random.Random
 
 /**
  * Passive user-space IPv4 TCP/UDP forwarder with instant IPv6->IPv4 Happy Eyeballs fallback,
- * TLS SNI, QUIC Initial SNI, DNS caching, per-flow byte/duration accounting, screen/lock
- * tagging, and offline tracker classification.
+ * TLS SNI, QUIC Initial SNI, persistent DNS inference, per-flow connection IDs,
+ * start/end timestamps, byte/duration accounting, screen/lock/battery/foreground-app tagging,
+ * and offline tracker classification.
  */
 class PacketForwarder(
+    private val sessionId: String,
     private val vpnService: VpnService,
     private val tunInput: FileInputStream,
     private val tunOutput: FileOutputStream,
     private val appResolver: AppResolver,
     private val deviceContextMonitor: DeviceContextMonitor,
+    private val initialDnsMappings: List<DnsMappingEntity> = emptyList(),
+    private val onDnsLearned: (DnsMappingEntity) -> Unit = {},
     private val onConnectionLogged: (ConnectionLogEntity, (Long) -> Unit) -> Unit,
-    private val onFlowMetricsUpdated: (Long, Long, Long, Long) -> Unit
+    private val onFlowMetricsUpdated: (Long, Long, Long, Long, Long, String) -> Unit
 ) {
     private val running = AtomicBoolean(false)
     private val tunWriteLock = Any()
-    private val dnsCache = DnsCache()
+    private val dnsCache = DnsCache().apply { preload(initialDnsMappings) }
 
     private val selector: Selector = Selector.open()
     private val tcpSessions = ConcurrentHashMap<String, TcpSession>()
@@ -59,6 +65,7 @@ class PacketForwarder(
     private enum class TcpState { SYN_SENT, ESTABLISHED, CLOSING }
 
     private class TcpSession(
+        val connectionId: String,
         val key: String,
         val srcIpBytes: ByteArray,
         val dstIpBytes: ByteArray,
@@ -78,10 +85,13 @@ class PacketForwarder(
         @Volatile var bytesSent: Long = 0L,
         @Volatile var bytesReceived: Long = 0L,
         @Volatile var lastFlushedBytes: Long = 0L,
+        @Volatile var resultStatus: String = "ESTABLISHED",
+        @Volatile var lastFlushedResult: String = "ESTABLISHED",
         val pendingWrites: ConcurrentLinkedQueue<ByteBuffer> = ConcurrentLinkedQueue()
     )
 
     private class UdpSession(
+        val connectionId: String,
         val key: String,
         val srcIpBytes: ByteArray,
         val dstIpBytes: ByteArray,
@@ -96,7 +106,8 @@ class PacketForwarder(
         @Volatile var dbRowId: Long = -1L,
         @Volatile var bytesSent: Long = 0L,
         @Volatile var bytesReceived: Long = 0L,
-        @Volatile var lastFlushedBytes: Long = 0L
+        @Volatile var lastFlushedBytes: Long = 0L,
+        @Volatile var resultStatus: String = "ACTIVE"
     )
 
     fun start() {
@@ -164,7 +175,10 @@ class PacketForwarder(
         val key = flowKey(ip.sourceIp, tcp.sourcePort, ip.destIp, tcp.destPort)
 
         if (tcp.isRst) {
-            tcpSessions.remove(key)?.let { closeTcpSession(it, sendRst = false) }
+            tcpSessions.remove(key)?.let {
+                it.resultStatus = "RESET_BY_PEER"
+                closeTcpSession(it, sendRst = false)
+            }
             return
         }
 
@@ -196,8 +210,7 @@ class PacketForwarder(
             if (tcp.seqNum == session.clientNextSeq) {
                 session.clientNextSeq = (session.clientNextSeq + 1L) and 0xFFFFFFFFL
             }
-            val cached = dnsCache.get(session.dstIp)
-            ensureTcpLogged(session, domain = cached, source = if (cached != null) "DNS_CACHE" else "RAW_IP")
+            logTcpWithInferredDns(session)
             sendTcpControl(
                 srcIp = session.dstIpBytes,
                 srcPort = session.dstPort,
@@ -208,6 +221,7 @@ class PacketForwarder(
                 flags = TcpHeader.FLAG_FIN or TcpHeader.FLAG_ACK
             )
             session.mySeq = (session.mySeq + 1L) and 0xFFFFFFFFL
+            session.resultStatus = "CLOSED_SUCCESS"
             tcpSessions.remove(key)
             closeTcpSession(session, sendRst = false)
             return
@@ -286,6 +300,7 @@ class PacketForwarder(
 
         val now = System.currentTimeMillis()
         val session = TcpSession(
+            connectionId = UUID.randomUUID().toString().replace("-", "").take(12),
             key = key,
             srcIpBytes = ip.sourceIpBytes,
             dstIpBytes = ip.destIpBytes,
@@ -312,6 +327,8 @@ class PacketForwarder(
                     channel.register(selector, SelectionKey.OP_CONNECT, session)
                 }
             } catch (_: Exception) {
+                session.resultStatus = "FAILED_CONNECT"
+                logTcpWithInferredDns(session)
                 tcpSessions.remove(key)
                 closeTcpSession(session, sendRst = true)
             }
@@ -340,46 +357,73 @@ class PacketForwarder(
     ) {
         val sni = TlsSniParser.extractSni(buffer, offset, length)
         if (sni != null) {
-            ensureTcpLogged(session, domain = sni, source = "TLS_SNI")
+            recordLearnedIp(session.dstIp, sni, "TLS_SNI")
+            ensureTcpLogged(session, domain = sni, inferred = false, source = "TLS_SNI")
             return
         }
 
         val httpHost = HttpHostParser.extractHost(buffer, offset, length)
         if (httpHost != null) {
-            ensureTcpLogged(session, domain = httpHost, source = "HTTP_HOST")
+            recordLearnedIp(session.dstIp, httpHost, "HTTP_HOST")
+            ensureTcpLogged(session, domain = httpHost, inferred = false, source = "HTTP_HOST")
             return
         }
 
-        val cachedDomain = dnsCache.get(session.dstIp)
+        logTcpWithInferredDns(session)
+    }
+
+    private fun logTcpWithInferredDns(session: TcpSession) {
+        val inferred = dnsCache.lookupInferred(session.dstIp)
         ensureTcpLogged(
             session = session,
-            domain = cachedDomain,
-            source = if (cachedDomain != null) "DNS_CACHE" else "RAW_IP"
+            domain = inferred?.domain,
+            inferred = inferred?.inferred ?: false,
+            source = inferred?.detectionSource ?: "RAW_IP"
         )
     }
 
-    private fun ensureTcpLogged(session: TcpSession, domain: String?, source: String) {
+    private fun recordLearnedIp(ip: String, domain: String, source: String) {
+        val now = System.currentTimeMillis()
+        dnsCache.putPersistent(ip, domain, now)
+        onDnsLearned(DnsMappingEntity(ip = ip, domain = domain.lowercase(), source = source, lastSeenMs = now))
+    }
+
+    private fun ensureTcpLogged(
+        session: TcpSession,
+        domain: String?,
+        inferred: Boolean,
+        source: String
+    ) {
         if (session.logged) return
         session.logged = true
         val state = deviceContextMonitor.snapshot()
         val tracker = TrackerClassifier.classify(domain)
         onConnectionLogged(
             ConnectionLogEntity(
+                connectionId = session.connectionId,
+                sessionId = sessionId,
                 timestampMs = session.createdAtMs,
+                endTimestampMs = session.lastActiveMs,
                 uid = session.app.uid,
                 appName = session.app.appName,
                 packageName = session.app.packageName,
+                appVersion = session.app.appVersion,
                 protocol = "TCP",
                 domain = domain,
+                domainInferred = inferred,
                 destinationIp = session.dstIp,
                 destinationPort = session.dstPort,
                 sourcePort = session.srcPort,
                 detectionSource = source,
+                connectionResult = session.resultStatus,
                 bytesSent = session.bytesSent,
                 bytesReceived = session.bytesReceived,
                 durationMs = (session.lastActiveMs - session.createdAtMs).coerceAtLeast(0L),
+                networkType = state.networkType,
                 screenOn = state.screenOn,
                 deviceLocked = state.deviceLocked,
+                foregroundApp = state.foregroundApp,
+                batteryPct = state.batteryPct,
                 trackerCategory = tracker.category,
                 trackerOwner = tracker.owner
             )
@@ -436,6 +480,7 @@ class PacketForwarder(
             }
 
             val created = UdpSession(
+                connectionId = UUID.randomUUID().toString().replace("-", "").take(12),
                 key = key,
                 srcIpBytes = ip.sourceIpBytes,
                 dstIpBytes = ip.destIpBytes,
@@ -471,30 +516,43 @@ class PacketForwarder(
             val tracker = TrackerClassifier.classify(queriedDomain)
             onConnectionLogged(
                 ConnectionLogEntity(
+                    connectionId = UUID.randomUUID().toString().replace("-", "").take(12),
+                    sessionId = sessionId,
                     timestampMs = now,
+                    endTimestampMs = now,
                     uid = session.app.uid,
                     appName = session.app.appName,
                     packageName = session.app.packageName,
+                    appVersion = session.app.appVersion,
                     protocol = "DNS",
                     domain = queriedDomain,
+                    domainInferred = false,
                     destinationIp = session.dstIp,
                     destinationPort = session.dstPort,
                     sourcePort = session.srcPort,
                     detectionSource = "DNS_QUERY",
+                    connectionResult = "SENT",
                     bytesSent = udp.payloadLength.toLong(),
+                    networkType = state.networkType,
                     screenOn = state.screenOn,
                     deviceLocked = state.deviceLocked,
+                    foregroundApp = state.foregroundApp,
+                    batteryPct = state.batteryPct,
                     trackerCategory = tracker.category,
                     trackerOwner = tracker.owner
                 )
             ) { /* DNS queries are single-shot logs */ }
         } else if (isNewFlow && !isDns) {
             val quicSni = QuicSniParser.extractSni(buffer, udp.payloadOffset, udp.payloadLength)
-            val cachedDomain = if (quicSni == null) dnsCache.get(session.dstIp) else null
-            val resolvedDomain = quicSni ?: cachedDomain
+            if (quicSni != null) {
+                recordLearnedIp(session.dstIp, quicSni, "QUIC_SNI")
+            }
+            val inferred = if (quicSni == null) dnsCache.lookupInferred(session.dstIp) else null
+            val resolvedDomain = quicSni ?: inferred?.domain
+            val isInferred = quicSni == null && (inferred?.inferred ?: false)
             val detectionSource = when {
                 quicSni != null -> "QUIC_SNI"
-                cachedDomain != null -> "DNS_CACHE"
+                inferred != null -> inferred.detectionSource
                 else -> "RAW_IP"
             }
             val state = deviceContextMonitor.snapshot()
@@ -502,21 +560,30 @@ class PacketForwarder(
             val targetSession = session
             onConnectionLogged(
                 ConnectionLogEntity(
+                    connectionId = targetSession.connectionId,
+                    sessionId = sessionId,
                     timestampMs = now,
+                    endTimestampMs = now,
                     uid = targetSession.app.uid,
                     appName = targetSession.app.appName,
                     packageName = targetSession.app.packageName,
+                    appVersion = targetSession.app.appVersion,
                     protocol = "UDP",
                     domain = resolvedDomain,
+                    domainInferred = isInferred,
                     destinationIp = targetSession.dstIp,
                     destinationPort = targetSession.dstPort,
                     sourcePort = targetSession.srcPort,
                     detectionSource = detectionSource,
+                    connectionResult = targetSession.resultStatus,
                     bytesSent = targetSession.bytesSent,
                     bytesReceived = targetSession.bytesReceived,
                     durationMs = 0L,
+                    networkType = state.networkType,
                     screenOn = state.screenOn,
                     deviceLocked = state.deviceLocked,
+                    foregroundApp = state.foregroundApp,
+                    batteryPct = state.batteryPct,
                     trackerCategory = tracker.category,
                     trackerOwner = tracker.owner
                 )
@@ -530,6 +597,7 @@ class PacketForwarder(
             val payloadBuffer = ByteBuffer.wrap(buffer, udp.payloadOffset, udp.payloadLength)
             session.channel.write(payloadBuffer)
         } catch (_: Exception) {
+            session.resultStatus = "WRITE_ERROR"
             udpSessions.remove(key)
             flushUdpMetrics(session, force = true)
             closeQuietly(session.channel)
@@ -610,12 +678,7 @@ class PacketForwarder(
                 readBuffer.clear()
                 val bytesRead = session.channel.read(readBuffer)
                 if (bytesRead == -1) {
-                    val cached = dnsCache.get(session.dstIp)
-                    ensureTcpLogged(
-                        session = session,
-                        domain = cached,
-                        source = if (cached != null) "DNS_CACHE" else "RAW_IP"
-                    )
+                    logTcpWithInferredDns(session)
                     sendTcpControl(
                         srcIp = session.dstIpBytes,
                         srcPort = session.dstPort,
@@ -626,14 +689,14 @@ class PacketForwarder(
                         flags = TcpHeader.FLAG_FIN or TcpHeader.FLAG_ACK
                     )
                     session.mySeq = (session.mySeq + 1L) and 0xFFFFFFFFL
+                    session.resultStatus = "CLOSED_SUCCESS"
                     tcpSessions.remove(session.key)
                     closeTcpSession(session, sendRst = false)
                 } else if (bytesRead > 0) {
                     session.lastActiveMs = System.currentTimeMillis()
                     session.bytesReceived += bytesRead
                     if (!session.logged && session.lastActiveMs - session.createdAtMs > 200L) {
-                        val cached = dnsCache.get(session.dstIp)
-                        ensureTcpLogged(session, cached, if (cached != null) "DNS_CACHE" else "RAW_IP")
+                        logTcpWithInferredDns(session)
                     }
                     val packet = IpV4Packet.buildTcpPacket(
                         srcIp = session.dstIpBytes,
@@ -652,6 +715,12 @@ class PacketForwarder(
                 }
             }
         } catch (_: Exception) {
+            if (session.state == TcpState.SYN_SENT) {
+                session.resultStatus = "FAILED_CONNECT"
+                logTcpWithInferredDns(session)
+            } else {
+                session.resultStatus = "READ_ERROR"
+            }
             tcpSessions.remove(session.key)
             closeTcpSession(session, sendRst = true)
         }
@@ -674,8 +743,17 @@ class PacketForwarder(
 
             if (session.dstPort == 53) {
                 val mappings = DnsParser.parseResponseMappings(payload, 0, bytesRead)
+                val now = System.currentTimeMillis()
                 for (m in mappings) {
                     dnsCache.put(m.ip, m.domain, m.ttlSeconds)
+                    onDnsLearned(
+                        DnsMappingEntity(
+                            ip = m.ip,
+                            domain = m.domain.lowercase(),
+                            source = "DNS_ANSWER",
+                            lastSeenMs = now
+                        )
+                    )
                 }
             }
 
@@ -689,6 +767,7 @@ class PacketForwarder(
             )
             writeToTun(responsePacket)
         } catch (_: Exception) {
+            session.resultStatus = "READ_ERROR"
             udpSessions.remove(session.key)
             flushUdpMetrics(session, force = true)
             closeQuietly(session.channel)
@@ -700,10 +779,10 @@ class PacketForwarder(
         while (tcpIter.hasNext()) {
             val session = tcpIter.next().value
             if (!session.logged && now - session.createdAtMs > 2_000L) {
-                val cached = dnsCache.get(session.dstIp)
-                ensureTcpLogged(session, cached, if (cached != null) "DNS_CACHE" else "RAW_IP")
+                logTcpWithInferredDns(session)
             }
             if (now - session.lastActiveMs > TCP_IDLE_TIMEOUT_MS) {
+                session.resultStatus = "TIMEOUT_IDLE"
                 tcpIter.remove()
                 closeTcpSession(session, sendRst = false)
             } else {
@@ -715,6 +794,7 @@ class PacketForwarder(
         while (udpIter.hasNext()) {
             val session = udpIter.next().value
             if (now - session.lastActiveMs > UDP_IDLE_TIMEOUT_MS) {
+                session.resultStatus = "CLOSED_SUCCESS"
                 udpIter.remove()
                 flushUdpMetrics(session, force = true)
                 closeQuietly(session.channel)
@@ -728,20 +808,35 @@ class PacketForwarder(
         val rowId = session.dbRowId
         if (rowId <= 0L) return
         val total = session.bytesSent + session.bytesReceived
-        if (!force && total == session.lastFlushedBytes) return
+        if (!force && total == session.lastFlushedBytes && session.resultStatus == session.lastFlushedResult) return
         session.lastFlushedBytes = total
+        session.lastFlushedResult = session.resultStatus
         val duration = (session.lastActiveMs - session.createdAtMs).coerceAtLeast(0L)
-        onFlowMetricsUpdated(rowId, session.bytesSent, session.bytesReceived, duration)
+        onFlowMetricsUpdated(
+            rowId,
+            session.bytesSent,
+            session.bytesReceived,
+            duration,
+            session.lastActiveMs,
+            session.resultStatus
+        )
     }
 
     private fun flushUdpMetrics(session: UdpSession, force: Boolean) {
         val rowId = session.dbRowId
         if (rowId <= 0L) return
         val total = session.bytesSent + session.bytesReceived
-        if (!force && total == session.lastFlushedBytes) return
+        if (!force && total == session.lastFlushedBytes && session.resultStatus == "ACTIVE") return
         session.lastFlushedBytes = total
         val duration = (session.lastActiveMs - session.createdAtMs).coerceAtLeast(0L)
-        onFlowMetricsUpdated(rowId, session.bytesSent, session.bytesReceived, duration)
+        onFlowMetricsUpdated(
+            rowId,
+            session.bytesSent,
+            session.bytesReceived,
+            duration,
+            session.lastActiveMs,
+            session.resultStatus
+        )
     }
 
     private fun closeTcpSession(session: TcpSession, sendRst: Boolean) {

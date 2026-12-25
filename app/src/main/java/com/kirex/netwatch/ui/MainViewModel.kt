@@ -7,11 +7,17 @@ import androidx.lifecycle.viewModelScope
 import com.kirex.netwatch.data.AppDatabase
 import com.kirex.netwatch.data.AppSummary
 import com.kirex.netwatch.data.ConnectionLogEntity
+import com.kirex.netwatch.data.ExperimentRandomizer
+import com.kirex.netwatch.data.ExperimentTrialEntity
 import com.kirex.netwatch.data.LogExporter
 import com.kirex.netwatch.data.LogStats
+import com.kirex.netwatch.data.RepeatedConnectionAlert
 import com.kirex.netwatch.data.ResearchEventEntity
+import com.kirex.netwatch.data.SessionSummary
 import com.kirex.netwatch.monitor.DeviceContextMonitor
 import com.kirex.netwatch.monitor.MicActivityMonitor
+import com.kirex.netwatch.monitor.NetworkStatsTracker
+import com.kirex.netwatch.monitor.VpnFreeMonitorService
 import com.kirex.netwatch.updater.ReleaseUpdateInfo
 import com.kirex.netwatch.updater.UpdateManager
 import com.kirex.netwatch.vpn.NetWatchVpnService
@@ -29,8 +35,15 @@ import kotlinx.coroutines.withContext
 
 enum class ExportFormat(val mimeType: String, val extension: String) {
     CSV("text/csv", "csv"),
-    JSON("application/json", "json")
+    JSON("application/json", "json"),
+    ZIP("application/zip", "zip")
 }
+
+data class SessionComparison(
+    val sessionA: SessionSummary,
+    val sessionB: SessionSummary,
+    val newTargetsInB: List<String>
+)
 
 private data class LogFilter(
     val query: String,
@@ -44,6 +57,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getInstance(application)
     private val logDao = db.connectionLogDao()
     private val eventDao = db.researchEventDao()
+    private val dnsDao = db.dnsMappingDao()
+    private val trialDao = db.experimentTrialDao()
     private val deviceContextMonitor = DeviceContextMonitor(application)
 
     private val _searchQuery = MutableStateFlow("")
@@ -64,6 +79,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _privateDnsActive = MutableStateFlow(false)
     val privateDnsActive: StateFlow<Boolean> = _privateDnsActive.asStateFlow()
 
+    private val _hasUsageStatsPermission = MutableStateFlow(false)
+    val hasUsageStatsPermission: StateFlow<Boolean> = _hasUsageStatsPermission.asStateFlow()
+
     private val _availableUpdate = MutableStateFlow<ReleaseUpdateInfo?>(null)
     val availableUpdate: StateFlow<ReleaseUpdateInfo?> = _availableUpdate.asStateFlow()
 
@@ -73,7 +91,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _updateDownloadProgress = MutableStateFlow<Float?>(null)
     val updateDownloadProgress: StateFlow<Float?> = _updateDownloadProgress.asStateFlow()
 
-    val isCapturing: StateFlow<Boolean> = NetWatchVpnService.isRunning
+    private val _sessionComparison = MutableStateFlow<SessionComparison?>(null)
+    val sessionComparison: StateFlow<SessionComparison?> = _sessionComparison.asStateFlow()
+
+    val isVpnCapturing: StateFlow<Boolean> = NetWatchVpnService.isRunning
+    val isVpnFreeCapturing: StateFlow<Boolean> = VpnFreeMonitorService.isRunning
     val isMicActive: StateFlow<Boolean> = MicActivityMonitor.isMicActive
 
     val stats: StateFlow<LogStats> = logDao.observeStats().stateIn(
@@ -94,7 +116,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = emptyList()
     )
 
+    val repeatedAlerts: StateFlow<List<RepeatedConnectionAlert>> =
+        logDao.observeRepeatedConnectionAlerts(minAttempts = 4).stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList()
+        )
+
+    val sessions: StateFlow<List<SessionSummary>> = logDao.observeSessions().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList()
+    )
+
     val researchEvents: StateFlow<List<ResearchEventEntity>> = eventDao.observeRecent(200).stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList()
+    )
+
+    val experimentTrials: StateFlow<List<ExperimentTrialEntity>> = trialDao.observeRecent(200).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyList()
@@ -124,6 +165,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshDeviceChecks() {
         _privateDnsActive.value = deviceContextMonitor.isPrivateDnsActive()
+        _hasUsageStatsPermission.value = NetworkStatsTracker.hasUsageStatsPermission(getApplication())
     }
 
     fun updateSearchQuery(query: String) {
@@ -161,11 +203,99 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun createRandomBlindedTrial(includeCoLocation: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = trialDao.getAllForExport()
+            val nextCode = ExperimentRandomizer.nextTrialCode(existing.distinctBy { it.trialCode }.size)
+            val treatment = ExperimentRandomizer.assignRandomTreatment(includeCoLocation)
+            val snap = deviceContextMonitor.snapshot()
+            val activeSession = NetWatchVpnService.currentSessionId.value.ifBlank {
+                VpnFreeMonitorService.currentSessionId.value
+            }
+
+            trialDao.insert(
+                ExperimentTrialEntity(
+                    timestampMs = System.currentTimeMillis(),
+                    sessionId = activeSession,
+                    trialCode = nextCode,
+                    treatment = treatment,
+                    phase = "ASSIGNED",
+                    notes = "Keep spoken product name off this phone",
+                    screenOn = snap.screenOn,
+                    networkType = snap.networkType,
+                    batteryPct = snap.batteryPct
+                )
+            )
+            _statusMessage.value = "$nextCode assigned: $treatment"
+        }
+    }
+
+    fun logTrialPhase(
+        trialCode: String,
+        treatment: String,
+        phase: String,
+        adPlatform: String = "",
+        notes: String = "",
+        screenshotUri: Uri? = null
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = deviceContextMonitor.snapshot()
+            val activeSession = NetWatchVpnService.currentSessionId.value.ifBlank {
+                VpnFreeMonitorService.currentSessionId.value
+            }
+            val copied = screenshotUri?.let {
+                ExperimentRandomizer.copyScreenshotToAppStorage(getApplication(), it, trialCode)
+            }
+
+            trialDao.insert(
+                ExperimentTrialEntity(
+                    timestampMs = System.currentTimeMillis(),
+                    sessionId = activeSession,
+                    trialCode = trialCode,
+                    treatment = treatment,
+                    phase = phase,
+                    adPlatform = adPlatform.trim(),
+                    notes = notes.trim(),
+                    screenshotPath = copied?.first,
+                    screenshotSha256 = copied?.second,
+                    screenOn = snap.screenOn,
+                    networkType = snap.networkType,
+                    batteryPct = snap.batteryPct
+                )
+            )
+            _statusMessage.value = if (copied != null) {
+                "Logged $phase for $trialCode (with screenshot)"
+            } else {
+                "Logged $phase for $trialCode"
+            }
+        }
+    }
+
+    fun compareSessions(sessionA: SessionSummary, sessionB: SessionSummary) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val targetsA = logDao.getTargetsForSession(sessionA.sessionId).toSet()
+            val targetsB = logDao.getTargetsForSession(sessionB.sessionId)
+            val newInB = targetsB.filter { it !in targetsA }.sorted()
+            _sessionComparison.value = SessionComparison(
+                sessionA = sessionA,
+                sessionB = sessionB,
+                newTargetsInB = newInB
+            )
+        }
+    }
+
+    fun clearSessionComparison() {
+        _sessionComparison.value = null
+    }
+
     fun clearAllData() {
         viewModelScope.launch(Dispatchers.IO) {
             logDao.clearAll()
             eventDao.clearAll()
-            _statusMessage.value = "Cleared all connection logs and research events"
+            dnsDao.clearAll()
+            trialDao.clearAll()
+            _sessionComparison.value = null
+            _statusMessage.value = "Cleared all logs, DNS history, events, and trials"
         }
     }
 
@@ -175,14 +305,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     val allLogs = logDao.getAllForExport()
                     val allEvents = eventDao.getAllForExport()
-                    val content = when (format) {
-                        ExportFormat.CSV -> LogExporter.toCsv(allLogs, allEvents)
-                        ExportFormat.JSON -> LogExporter.toJson(allLogs, allEvents)
-                    }
+                    val allTrials = trialDao.getAllForExport()
                     getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(content.toByteArray(Charsets.UTF_8))
+                        when (format) {
+                            ExportFormat.CSV -> out.write(LogExporter.toCsv(allLogs, allEvents).toByteArray(Charsets.UTF_8))
+                            ExportFormat.JSON -> out.write(LogExporter.toJson(allLogs, allEvents, allTrials).toByteArray(Charsets.UTF_8))
+                            ExportFormat.ZIP -> LogExporter.writeExperimentZipBundle(out, allLogs, allEvents, allTrials)
+                        }
                     } ?: return@withContext "Unable to open output file"
-                    "Exported ${allLogs.size} connections + ${allEvents.size} events (${format.name})"
+                    "Exported ${allLogs.size} flows, ${allEvents.size} events, ${allTrials.size} trials (${format.name})"
                 } catch (e: Exception) {
                     "Export failed: ${e.message}"
                 }

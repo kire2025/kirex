@@ -15,6 +15,12 @@ An on-device, no-root Android passive network & privacy research monitor built i
 4. **Live Hardware Microphone Monitor (`MicActivityMonitor`):** Uses `AudioManager.registerAudioRecordingCallback` (**requires zero `RECORD_AUDIO` permission**) to log exact millisecond `MIC_START` / `MIC_STOP` events alongside network flows.
 5. **Screen / Lock Context & Experiment Markers:** Tags every flow with `screenOn` and `deviceLocked`, and provides 1-tap experiment markers (*Spoke Trigger Word*, *Placed Order*, *Friend Searched Nearby*, *Saw Matching Ad*) merged chronologically into the CSV/JSON exports.
 6. **Built-In Tracker Classifier & Per-App Dashboard:** Offline classification of known ad trackers, analytics SDKs, social SDKs, and data brokers (`Meta`, `TikTok/ByteDance`, `Google Ads`, `X Ads`, `AppsFlyer`, `Adjust`, `Branch`, `LiveRamp`, etc.), plus a **By App** summary ranked by **Screen-Off Upload Bytes**.
+7. **VPN-Free Monitor Mode (`NetworkStatsTracker` + `VpnFreeMonitorService`):** Uses Android's `NetworkStatsManager` (with *Usage Access*) + `MicActivityMonitor` to log per-app upload/download byte spikes (Wi-Fi/Cellular, Foreground/Background) and mic activations **without** using `VpnService`—ideal when apps block VPNs or another VPN is active.
+8. **Full Research Context Matrix:**
+   - **Connection Result & Duration:** Records `ESTABLISHED`, `CLOSED`, `CONNECT_FAILED`, `RST_BY_PEER`, `TIMEOUT_IDLE`, `WRITE_ERROR`, `READ_ERROR` so retries/failures stand out.
+   - **Network Type & Changes:** Tags every flow with `WIFI` / `CELLULAR` / `ETHERNET` and logs `NET_CHANGE` events when switching networks.
+   - **Screen State & Foreground App:** Tags `screenOn`, `deviceLocked`, and `foregroundApp` (when Usage Access is granted) so you know what you were touching when a background app phoned home.
+   - **App Versions & Settings Snapshots:** Logs each app's exact `versionName (versionCode)`, plus `SESSION_START` / `SESSION_STOP` / `BATTERY_SAMPLE` events capturing device battery %, charging state, Battery Saver, Private DNS, and Android SDK. *(Note: Android restricts per-app mAh battery stats to system/root/ADB `dumpsys batterystats`, so NetWatch records device battery drain + per-app screen-off network activity.)*
 
 ---
 
