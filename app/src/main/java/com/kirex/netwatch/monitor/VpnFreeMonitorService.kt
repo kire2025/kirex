@@ -157,7 +157,7 @@ class VpnFreeMonitorService : Service() {
     }
 
     private fun stopMonitoring() {
-        val wasRunning = _isRunning.getAndSet(false)
+        val wasRunning = _isRunning.compareAndSet(true, false)
         pollJob?.cancel()
         pollJob = null
         batterySampleJob?.cancel()

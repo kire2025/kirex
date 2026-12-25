@@ -196,7 +196,7 @@ class NetWatchVpnService : VpnService() {
     }
 
     private fun stopCapture() {
-        val wasRunning = _isRunning.getAndSet(false)
+        val wasRunning = _isRunning.compareAndSet(true, false)
         batterySampleJob?.cancel()
         batterySampleJob = null
         networkCallbackHandle?.unregister()
