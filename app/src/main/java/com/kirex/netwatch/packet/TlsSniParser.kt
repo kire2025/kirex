@@ -7,8 +7,7 @@ object TlsSniParser {
     private const val SNI_HOST_NAME_TYPE = 0x00
 
     /**
-     * Extracts the Server Name Indication (SNI) hostname from a TLS ClientHello packet.
-     * Returns null if the payload is not a valid TLS ClientHello or has no SNI extension.
+     * Extracts the Server Name Indication (SNI) hostname from a full TLS record (TCP).
      */
     fun extractSni(payload: ByteArray, offset: Int, length: Int): String? {
         val end = offset + length
@@ -17,9 +16,17 @@ object TlsSniParser {
         // TLS record header (5 bytes): ContentType(1) + Version(2) + Length(2)
         if ((payload[offset].toInt() and 0xFF) != TLS_HANDSHAKE_CONTENT_TYPE) return null
 
-        var pos = offset + 5
-        if (pos + 4 > end) return null
+        return extractSniFromHandshake(payload, offset + 5, length - 5)
+    }
 
+    /**
+     * Extracts SNI directly from a TLS Handshake ClientHello message (used by both TLS and QUIC CRYPTO frames).
+     */
+    fun extractSniFromHandshake(payload: ByteArray, offset: Int, length: Int): String? {
+        val end = offset + length
+        if (length < 38 || end > payload.size) return null
+
+        var pos = offset
         // Handshake header (4 bytes): Type(1) + Length(3)
         if ((payload[pos].toInt() and 0xFF) != TLS_CLIENT_HELLO) return null
         pos += 4

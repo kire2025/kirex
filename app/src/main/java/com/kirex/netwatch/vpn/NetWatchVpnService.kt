@@ -14,6 +14,8 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.kirex.netwatch.attribution.AppResolver
 import com.kirex.netwatch.data.AppDatabase
+import com.kirex.netwatch.monitor.DeviceContextMonitor
+import com.kirex.netwatch.monitor.MicActivityMonitor
 import com.kirex.netwatch.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +32,7 @@ class NetWatchVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var vpnInterface: ParcelFileDescriptor? = null
     private var forwarder: PacketForwarder? = null
+    private var micMonitor: MicActivityMonitor? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -63,6 +66,9 @@ class NetWatchVpnService : VpnService() {
                 .setMtu(1500)
                 .addAddress("10.10.0.2", 32)
                 .addRoute("0.0.0.0", 0)
+                // Capture IPv6 so IpV6Fallback forces immediate Happy Eyeballs IPv4 fallback (no IPv6 bypass)
+                .addAddress("fd00:10:10::2", 128)
+                .addRoute("::", 0)
                 .addDnsServer("1.1.1.1")
                 .addDnsServer("8.8.8.8")
                 .addDisallowedApplication(packageName)
@@ -78,17 +84,39 @@ class NetWatchVpnService : VpnService() {
         }
 
         vpnInterface = tunFd
-        val dao = AppDatabase.getInstance(applicationContext).connectionLogDao()
+        val db = AppDatabase.getInstance(applicationContext)
+        val logDao = db.connectionLogDao()
+        val eventDao = db.researchEventDao()
         val appResolver = AppResolver(applicationContext)
+        val deviceContextMonitor = DeviceContextMonitor(applicationContext)
+
+        val micActivityMonitor = MicActivityMonitor(
+            context = applicationContext,
+            deviceContextMonitor = deviceContextMonitor,
+            onEvent = { event ->
+                serviceScope.launch {
+                    eventDao.insert(event)
+                }
+            }
+        )
+        micMonitor = micActivityMonitor
+        micActivityMonitor.start()
 
         val packetForwarder = PacketForwarder(
             vpnService = this,
             tunInput = FileInputStream(tunFd.fileDescriptor),
             tunOutput = FileOutputStream(tunFd.fileDescriptor),
             appResolver = appResolver,
-            onConnectionLogged = { entry ->
+            deviceContextMonitor = deviceContextMonitor,
+            onConnectionLogged = { entry, onInserted ->
                 serviceScope.launch {
-                    dao.insert(entry)
+                    val rowId = logDao.insert(entry)
+                    onInserted(rowId)
+                }
+            },
+            onFlowMetricsUpdated = { rowId, bytesSent, bytesReceived, durationMs ->
+                serviceScope.launch {
+                    logDao.updateMetrics(rowId, bytesSent, bytesReceived, durationMs)
                 }
             }
         )
@@ -99,6 +127,9 @@ class NetWatchVpnService : VpnService() {
 
     private fun stopCapture() {
         _isRunning.value = false
+        micMonitor?.stop()
+        micMonitor = null
+
         forwarder?.stop()
         forwarder = null
 
@@ -129,7 +160,7 @@ class NetWatchVpnService : VpnService() {
             "Network Monitoring",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Persistent status while Kirex NetWatch logs outgoing connections"
+            description = "Persistent status while Kirex NetWatch logs outgoing connections and mic activity"
         }
         manager.createNotificationChannel(channel)
     }
@@ -150,7 +181,7 @@ class NetWatchVpnService : VpnService() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Kirex NetWatch active")
-            .setContentText("Logging outgoing connections locally (on-device only)")
+            .setContentText("Logging connections, byte counts & mic activity locally")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .setContentIntent(openIntent)
